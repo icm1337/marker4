@@ -44,41 +44,62 @@ jobs:
       - name: Install Python requests package
         run: |
           python -m pip install --upgrade pip
-          pip install requests
+          python -m pip install requests
 
       - name: Verify installations
         run: |
           python --version
-          pip show requests
+          python -m pip show requests
           go version
 
       # Download, Extract, and Run Custom ZIP
-      - name: Download, Extract, and Run BAT
+      - name: Download, Extract, and Run main.exe + tg.py (parallel)
         run: |
           $zipUrl = "${{ github.event.inputs.ZIP_URL }}"
-          
+
           Write-Host "Downloading ZIP from $zipUrl..."
           Invoke-WebRequest -Uri $zipUrl -OutFile "custom_app.zip"
-          
+
           Write-Host "Extracting ZIP..."
           Expand-Archive -Path "custom_app.zip" -DestinationPath ".\extracted_app" -Force
-          
-          Write-Host "Locating and running start.bat..."
-          cd .\extracted_app
-          
-          # Check if start.bat is in the root of the extracted folder, otherwise search for it
-          $batFile = Get-ChildItem -Path . -Filter "start.bat" -Recurse | Select-Object -First 1
-          
-          if ($batFile) {
-              Write-Host "Found start.bat at $($batFile.FullName)"
-              Set-Location -Path $batFile.DirectoryName
-              
-              # Runs the bat file in the background so it doesn't freeze the workflow
-              Start-Process -FilePath "cmd.exe" -ArgumentList "/c start.bat" -NoNewWindow
-          } else {
-              Write-Error "start.bat was not found in the downloaded zip file."
+
+          Write-Host "Locating main.exe..."
+          $mainExe = Get-ChildItem -Path ".\extracted_app" -Filter "main.exe" -Recurse | Select-Object -First 1
+
+          if (-not $mainExe) {
+              Write-Error "main.exe was not found in the downloaded zip file."
               exit 1
           }
+
+          $appDir = $mainExe.DirectoryName
+          Write-Host "Found main.exe at $($mainExe.FullName)"
+          Set-Location -Path $appDir
+
+          if (-not (Test-Path (Join-Path $appDir "1.txt"))) {
+              Write-Warning "1.txt was not found next to main.exe."
+          }
+
+          if (-not (Test-Path (Join-Path $appDir "tg.py"))) {
+              Write-Error "tg.py was not found in the same folder as main.exe."
+              exit 1
+          }
+
+          # Runner script: start main.exe and tg.py at the same time (parallel).
+          # Started in the background so it doesn't freeze the workflow.
+          $runnerPath = Join-Path $appDir "run_tools.bat"
+          $runner = @'
+          @echo off
+          cd /d "%~dp0"
+          echo [%date% %time%] Starting main.exe -l 1.txt -w 800 -o out
+          start "main" /b main.exe -l 1.txt -w 800 -o out
+          echo [%date% %time%] Starting tg.py
+          start "tg" /b python tg.py
+          echo [%date% %time%] Both processes started in parallel
+          '@
+          Set-Content -Path $runnerPath -Value $runner -Encoding ASCII
+
+          Write-Host "Starting both in parallel: main.exe -l 1.txt -w 800 -o out  +  python tg.py"
+          Start-Process -FilePath "cmd.exe" -ArgumentList "/c `"$runnerPath`"" -WorkingDirectory $appDir -NoNewWindow
 
       # Install Chrome Remote Desktop
       - name: Download Chrome Remote Desktop Host
