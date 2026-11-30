@@ -1,25 +1,18 @@
-name: Chrome Remote Desktop (Windows)
+name: Run Tools (Windows)
 
 on:
   workflow_dispatch:
     inputs:
-      NAME:
-        description: "Name of the remote device"
-        required: true
-        default: "Github-Runner"
-      CODE:
-        description: "Paste ONLY the 4/... token from https://remotedesktop.google.com/headless"
-        required: true
-      PIN:
-        description: "6+ digit PIN"
-        required: true
-        default: "123456"
       ZIP_URL:
         description: "Direct link to the ZIP file to download"
         required: true
+      MAX_HOURS:
+        description: "Maximum runtime in hours before the job stops"
+        required: false
+        default: "6"
 
 jobs:
-  crd:
+  run-tools:
     runs-on: windows-2022
 
     steps:
@@ -27,19 +20,13 @@ jobs:
         run: systeminfo
 
       # Install tools
-      - name: Install 7-Zip, Python, and Go
+      - name: Install Python
         run: |
-          Write-Host "Downloading installers..."
-
-          Invoke-WebRequest "https://github.com/ip7z/7zip/releases/download/25.01/7z2501-x64.exe" -OutFile "7zip.exe"
+          Write-Host "Downloading installer..."
           Invoke-WebRequest "https://www.python.org/ftp/python/3.12.2/python-3.12.2-amd64.exe" -OutFile "python.exe"
-          Invoke-WebRequest "https://go.dev/dl/go1.22.5.windows-amd64.msi" -OutFile "go.msi"
 
           Write-Host "Installing..."
-
-          Start-Process ".\7zip.exe" -ArgumentList "/S" -Wait
           Start-Process ".\python.exe" -ArgumentList "/quiet InstallAllUsers=1 PrependPath=1" -Wait
-          Start-Process "msiexec.exe" -ArgumentList "/i go.msi /quiet /norestart" -Wait
 
       - name: Install Python requests package
         run: |
@@ -50,12 +37,17 @@ jobs:
         run: |
           python --version
           python -m pip show requests
-          go version
 
-      # Download, Extract, and Run Custom ZIP
+      # Download, Extract, and Run the bundled tools in parallel
       - name: Download, Extract, and Run main.exe + tg.py (parallel)
         run: |
           $zipUrl = "${{ github.event.inputs.ZIP_URL }}"
+
+          $maxHours = 0.0
+          if (-not [double]::TryParse("${{ github.event.inputs.MAX_HOURS }}", [ref]$maxHours) -or $maxHours -le 0) {
+              $maxHours = 6
+          }
+          Write-Host "Max runtime: $maxHours hour(s)"
 
           Write-Host "Downloading ZIP from $zipUrl..."
           Invoke-WebRequest -Uri $zipUrl -OutFile "custom_app.zip"
@@ -73,7 +65,6 @@ jobs:
 
           $appDir = $mainExe.DirectoryName
           Write-Host "Found main.exe at $($mainExe.FullName)"
-          Set-Location -Path $appDir
 
           if (-not (Test-Path (Join-Path $appDir "1.txt"))) {
               Write-Warning "1.txt was not found next to main.exe."
@@ -84,62 +75,60 @@ jobs:
               exit 1
           }
 
-          # Runner script: start main.exe and tg.py at the same time (parallel).
-          # Started in the background so it doesn't freeze the workflow.
-          $runnerPath = Join-Path $appDir "run_tools.bat"
-          $runner = @'
-          @echo off
-          cd /d "%~dp0"
-          echo [%date% %time%] Starting main.exe -l 1.txt -w 800 -o out
-          start "main" /b main.exe -l 1.txt -w 800 -o out
-          echo [%date% %time%] Starting tg.py
-          start "tg" /b python tg.py
-          echo [%date% %time%] Both processes started in parallel
-          '@
-          Set-Content -Path $runnerPath -Value $runner -Encoding ASCII
-
-          Write-Host "Starting both in parallel: main.exe -l 1.txt -w 800 -o out  +  python tg.py"
-          Start-Process -FilePath "cmd.exe" -ArgumentList "/c `"$runnerPath`"" -WorkingDirectory $appDir -NoNewWindow
-
-      # Install Chrome Remote Desktop
-      - name: Download Chrome Remote Desktop Host
-        run: |
-          Invoke-WebRequest `
-            -Uri "https://dl.google.com/edgedl/chrome-remote-desktop/chromeremotedesktophost.msi" `
-            -OutFile "crdhost.msi"
-
-      - name: Install Chrome Remote Desktop Host
-        run: |
-          Start-Process msiexec.exe -ArgumentList '/i crdhost.msi /quiet /norestart' -Wait
-
-      # Register CRD
-      - name: Register Chrome Remote Desktop
-        run: |
-          $token = "${{ github.event.inputs.CODE }}"
-          $pin   = "${{ github.event.inputs.PIN }}"
-          $name  = "${{ github.event.inputs.NAME }}"
-
-          $exe = "${env:ProgramFiles(x86)}\Google\Chrome Remote Desktop\CurrentVersion\remoting_start_host.exe"
-
-          & $exe `
-            --code="$token" `
-            --redirect-url="https://remotedesktop.google.com/_/oauthredirect" `
-            --name="$name" `
-            --pin="$pin"
-
-      # Keep alive + countdown
-      - name: Keep machine alive with timer (6 hours)
-        run: |
-          Write-Host "Machine ready."
-          Write-Host "Connect at: https://remotedesktop.google.com/access"
-
-          $totalMinutes = 360
-          $interval = 30
-
-          for ($elapsed = 0; $elapsed -lt $totalMinutes; $elapsed += $interval) {
-              $remaining = $totalMinutes - $elapsed
-              Write-Host "Machine time remaining: $remaining minutes"
-              Start-Sleep -Seconds ($interval * 60)
+          # Start both tools at the same time, in the same folder.
+          function Start-Tool($file, $arguments) {
+              $psi = New-Object System.Diagnostics.ProcessStartInfo
+              $psi.FileName = $file
+              $psi.Arguments = $arguments
+              $psi.WorkingDirectory = $appDir
+              $psi.UseShellExecute = $false
+              return [System.Diagnostics.Process]::Start($psi)
           }
 
-          Write-Host "Session time completed."
+          # Runner scripts: each tool's output goes to a log file instead of the Actions log.
+          $mainBat = Join-Path $appDir "run_main.bat"
+          $mainBatContent = @'
+          @echo off
+          cd /d "%~dp0"
+          main.exe -l 1.txt -w 800 -o out > main.log 2>&1
+          '@
+          Set-Content -Path $mainBat -Value $mainBatContent -Encoding ASCII
+
+          $tgBat = Join-Path $appDir "run_tg.bat"
+          $tgBatContent = @'
+          @echo off
+          cd /d "%~dp0"
+          python tg.py > tg.log 2>&1
+          '@
+          Set-Content -Path $tgBat -Value $tgBatContent -Encoding ASCII
+
+          Write-Host "Starting both in parallel (their output is written to main.log and tg.log)"
+          $main = Start-Tool "cmd.exe" "/c `"$mainBat`""
+          $tg = Start-Tool "cmd.exe" "/c `"$tgBat`""
+
+          # Keep the job (and the machine) alive while the tools are running.
+          $deadline = (Get-Date).AddHours($maxHours)
+          $nextReport = (Get-Date).AddMinutes(30)
+
+          while (-not $main.HasExited -or -not $tg.HasExited) {
+              if ((Get-Date) -gt $deadline) {
+                  Write-Warning "Max runtime of $maxHours hour(s) reached. Stopping remaining processes."
+                  if (-not $main.HasExited) { & taskkill.exe /PID $main.Id /T /F *> $null }
+                  if (-not $tg.HasExited) { & taskkill.exe /PID $tg.Id /T /F *> $null }
+                  break
+              }
+
+              if ((Get-Date) -ge $nextReport) {
+                  $running = @()
+                  if (-not $main.HasExited) { $running += "main.exe" }
+                  if (-not $tg.HasExited) { $running += "tg.py" }
+                  Write-Host "[$(Get-Date -Format 'HH:mm:ss')] Still running: $($running -join ', ')"
+                  $nextReport = (Get-Date).AddMinutes(30)
+              }
+
+              Start-Sleep -Seconds 5
+          }
+
+          if ($main.HasExited) { Write-Host "main.exe finished with exit code $($main.ExitCode)" }
+          if ($tg.HasExited) { Write-Host "tg.py finished with exit code $($tg.ExitCode)" }
+          Write-Host "Done."
